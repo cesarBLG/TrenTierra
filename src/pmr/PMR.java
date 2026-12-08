@@ -2,10 +2,11 @@ package pmr;
 
 import java.io.BufferedReader;
 import java.io.FileReader;
+import java.io.UnsupportedEncodingException;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 
 import javax.swing.Timer;
-import javax.xml.soap.Text;
 
 import pmr.gui.BotonTT;
 import pmr.gui.BotonTT.TipoBoton;
@@ -39,7 +40,7 @@ public class PMR {
 		PidoHablar,
 		EntroBanda,
 		ConformeTren,
-		DetenidoSeñal,
+		DetenidoSenal,
 		DetenidoTren,
 		SigoMarcha,
 		AveriaIF,
@@ -175,7 +176,7 @@ public class PMR {
 		mensajes_tren.put(Mensajes.PidoHablar, "PIDO HABLAR");
 		mensajes_tren.put(Mensajes.EntroBanda, "ENTRO BANDA");
 		mensajes_tren.put(Mensajes.ConformeTren, "  C O N F O R M E");
-		mensajes_tren.put(Mensajes.DetenidoSeñal, "DETENIDO ANTE SEÑAL");
+		mensajes_tren.put(Mensajes.DetenidoSenal, "DETENIDO ANTE SEÑAL");
 		mensajes_tren.put(Mensajes.DetenidoTren, "DETENIDO TREN");
 		mensajes_tren.put(Mensajes.SigoMarcha, "SIGO MARCHA");
 		mensajes_tren.put(Mensajes.AveriaIF, "AVERIA IF");

@@ -4,10 +4,12 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.UnsupportedEncodingException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 
 import javax.swing.Timer;
 
@@ -130,13 +132,12 @@ public class Arduino
 	{
 		if(out==null) return;
 		s = s+'\n';
-		char[] c = s.toCharArray();
 		try {
+			byte[] c = s.getBytes(StandardCharsets.UTF_8);
 			for(int i=0; i<c.length; i++) {
 				out.write(c[i]);
 			}
 		} catch (IOException e) {
-			// TODO Auto-generated catch block
 			e.printStackTrace();
 		}
 	}

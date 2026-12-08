@@ -20,7 +20,7 @@ public class Botones extends JPanel {
 		BotonTT pidohablar = new BotonTT(TipoBoton.PidoHablar);
 		BotonTT entrobanda = new BotonTT(TipoBoton.EntroBanda);
 		BotonTT bien = new BotonTT(TipoBoton.Bien);
-		BotonTT detenidosenal = new BotonTT(TipoBoton.DetenidoSeñal);
+		BotonTT detenidosenal = new BotonTT(TipoBoton.DetenidoSenal);
 		BotonTT detenidotren = new BotonTT(TipoBoton.DetenidoTren);
 		BotonTT megafonia = new BotonTT(TipoBoton.Megafonia);
 		BotonTT continuomarcha = new BotonTT(TipoBoton.SigoMarcha);

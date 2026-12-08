@@ -7,8 +7,13 @@
 #endif
 #include <set>
 #include <map>
+//#include <openssl/sha.h>
+#include <iostream>
+#include <chrono>
+#include <ctime>
 enum struct conn_status
 {
+    PendingUser,
     PendingPassword,
     PendingChannel,
     PendingType,
@@ -20,12 +25,26 @@ struct connection
     conn_status status;
     int channel;
     bool client;
+    int remaining_username_length;
+    std::string user;
+    int remaining_passwd_length;
+    std::string passwd;
 };
 std::map<int, connection> fds;
 std::map<int,std::set<int>> pmr_fds;
 std::map<int,int> pcr_fds;
+void log(std::string msg)
+{
+    auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    struct tm t = *localtime(&now);
+    std::cout<<"["<<t.tm_hour<<":"<<t.tm_min<<":"<<t.tm_sec<<"] "<<msg<<std::endl;
+}
 int main()
 {
+    /*unsigned char hash[SHA_DIGEST_LENGTH];
+    SHA1((const unsigned char*)"cesar", 5, hash);
+    std::cout<<hash<<std::endl;
+    return 0;*/
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2,2), &wsa);
@@ -92,7 +111,9 @@ int main()
                 {
                     connection con;
                     con.fd = cl;
-                    con.status = conn_status::PendingChannel;
+                    con.status = conn_status::PendingUser;
+                    con.remaining_username_length = 0;
+                    con.user = "cesar";
                     fds[cl] = con;
                 }
             }
@@ -120,6 +141,51 @@ int main()
                         {
                             switch (it->second.status)
                             {
+                                case conn_status::PendingUser:
+                                    if (it->second.remaining_username_length == -1)
+                                    {
+                                        it->second.remaining_username_length = buff[i];
+                                        i++;
+                                    }
+                                    else if (it->second.remaining_username_length > 0)
+                                    {
+                                        it->second.user += buff[i];
+                                        --it->second.remaining_username_length;
+                                        i++;
+                                    }
+                                    if (it->second.remaining_username_length == 0)
+                                    {
+                                        it->second.remaining_passwd_length = 0;
+                                        it->second.passwd = "1234";
+                                        it->second.status = conn_status::PendingPassword;
+                                    }
+                                    break;
+                                case conn_status::PendingPassword:
+                                    if (it->second.remaining_passwd_length == -1)
+                                    {
+                                        it->second.remaining_passwd_length = buff[i];
+                                        i++;
+                                    }
+                                    else if (it->second.remaining_passwd_length > 0)
+                                    {
+                                        it->second.passwd += buff[i];
+                                        --it->second.remaining_passwd_length;
+                                        i++;
+                                    }
+                                    if (it->second.remaining_passwd_length == 0)
+                                    {
+                                        if (it->second.user == "cesar" && it->second.passwd == "1234")
+                                        {
+                                            it->second.status = conn_status::PendingChannel;
+                                        }
+                                        else
+                                        {
+                                            log("Usuario "+it->second.user+": acceso denegado");
+                                            i = nread;
+                                            old_fds.insert(it->first);
+                                        }
+                                    }
+                                    break;
                                 case conn_status::PendingChannel:
                                     it->second.channel = buff[i];
                                     it->second.status = conn_status::PendingType;
@@ -131,12 +197,14 @@ int main()
                                     if (it->second.client)
                                     {
                                         pmr_fds[it->second.channel].insert(it->first);
+                                        log("Usuario "+it->second.user+" conectado como PMR al canal "+std::to_string(it->second.channel));
                                     }
                                     else
                                     {
                                         auto it2 = pcr_fds.find(it->second.channel);
                                         if (it2 != pcr_fds.end()) old_fds.insert(it2->first);
                                         pcr_fds[it->second.channel] = it->first;
+                                        log("Usuario "+it->second.user+" conectado como PCR al canal "+std::to_string(it->second.channel));
                                     }
                                     i++;
                                     break;
@@ -175,7 +243,17 @@ int main()
             }
             for (int fd : old_fds)
             {
-                fds.erase(fd);
+                auto it = fds.find(fd);
+                if (it != fds.end())
+                {
+                    log("Usuario "+it->second.user+" desconectado");
+                    #ifdef _WIN32
+                        if (shutdown(fd, SD_BOTH) == 0) closesocket(fd);
+                    #else
+                        if (shutdown(fd, SHUT_RDWR) == 0) close(fd);
+                    #endif
+                    fds.erase(it);
+                }
             }
         }
     }

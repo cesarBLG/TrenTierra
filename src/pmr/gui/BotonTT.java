@@ -23,7 +23,7 @@ public class BotonTT extends JButton {
 		PidoHablar,
 		EntroBanda,
 		Bien,
-		DetenidoSeñal,
+		DetenidoSenal,
 		DetenidoTren,
 		Megafonia,
 		SigoMarcha,

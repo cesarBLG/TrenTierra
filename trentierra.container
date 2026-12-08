@@ -1,0 +1,6 @@
+[Container]
+Image=localhost/trentierra:latest
+PublishPort=48301:48301
+
+[Install]
+WantedBy=default.target

@@ -36,7 +36,7 @@ public class PCR {
 		mensajes_tren.put(Mensajes.PidoHablar, "PIDO HABLAR");
 		mensajes_tren.put(Mensajes.EntroBanda, "ENTRO BANDA");
 		mensajes_tren.put(Mensajes.ConformeTren, "CONFORME");
-		mensajes_tren.put(Mensajes.DetenidoSeñal, "DETENIDO ANTE SEÑAL");
+		mensajes_tren.put(Mensajes.DetenidoSenal, "DETENIDO ANTE SEÑAL");
 		mensajes_tren.put(Mensajes.DetenidoTren, "DETENIDO TREN");
 		mensajes_tren.put(Mensajes.SigoMarcha, "SIGO MARCHA");
 		mensajes_tren.put(Mensajes.AveriaIF, "AVERIA IF");
