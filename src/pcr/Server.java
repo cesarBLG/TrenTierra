@@ -1,103 +1,57 @@
 package pcr;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
-import java.io.EOFException;
+import java.io.DataInputStream;
 import java.io.FileReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.Hashtable;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
-
-import javax.swing.JOptionPane;
-import javax.swing.Timer;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import pmr.PMR.Mensajes;
+import streaming.G711;
 import streaming.Input;
 import streaming.Output;
+import streaming.Protocolo;
+import streaming.Protocolo.Trama;
 
 public class Server {
-	boolean local;
-	List<Socket> sockets = new ArrayList<>();
-	HashMap<Socket, OutputStream> outputs = new HashMap<>();
-	String ip = "local";
-	PCR pcr;
-	Output audioOut;
-	public void read(Socket s)
-	{
-		try {
-			InputStream in = s.getInputStream();
-			int trn = in.read();
-			if (trn == -1) throw new EOFException();
-			trn = in.read() + trn * 256;
-			trn = in.read() + trn * 256;
-			int code = in.read();
-			if (code == -1) throw new EOFException();
-			if (code == 255)
-			{
-				int length = in.read();
-				byte[] data = new byte[length];
-				for (int i=0; i<length; i++)
-				{
-					data[i] = (byte)in.read();
-				}
-				pcr.textoRecibido(new String(data), trn);
-			}
-			else if (code == 254)
-			{
-				pcr.listatrenes.put(trn, System.currentTimeMillis());
-			}
-			else if (code == 253)
-			{
-				if (audioOut == null) audioOut = new Output();
-				byte[] data = new byte[Input.BUFFERSIZE];
-				int numread = 0;
-				while(numread<Input.BUFFERSIZE)
-					numread += in.read(data, numread, Input.BUFFERSIZE-numread);
-				audioOut.play(data);
-				int trn2 = -1;
-				if (trn == pcr.hable_pm1) trn2 = pcr.hable_pm2;
-				else if (trn == pcr.hable_pm2) trn2 = pcr.hable_pm1;
-				if (trn2 != -1)
-				{
-				}
-				else
-				{
-					
-				}
-			}
-			else if (code == 252) {}
-			else
-			{
-				pcr.mensajeRecibido(Mensajes.fromId(code), trn);
-			}
-			if (code != 253)
-			{
-				if (audioOut != null)
-				{
-					audioOut.stop();
-					audioOut = null;
-				}
-			}
-		} catch (EOFException e) {
-			sockets.remove(s);
-			outputs.remove(s);
-		} catch (IOException e) {
-			e.printStackTrace();
+	private static class Conexion {
+		final Socket socket;
+		final DataInputStream in;
+		final OutputStream out;
+		Conexion(Socket socket) throws IOException {
+			this.socket = socket;
+			this.in = new DataInputStream(socket.getInputStream());
+			this.out = socket.getOutputStream();
 		}
 	}
+
+	private final List<Conexion> conexiones = new CopyOnWriteArrayList<>();
+	/** Cola de envío de datos: los mensajes salen en orden y uno tras otro, sin descartarse. */
+	private final ExecutorService cola = Executors.newSingleThreadExecutor(r -> {
+		Thread t = new Thread(r, "PCR-envio");
+		t.setDaemon(true);
+		return t;
+	});
+	String ip = "local";
+	PCR pcr;
+
+	private Output audioOut;
+	/** Tren cuyo audio se escucha cuando no hay llamada del PCR en curso (p.ej. HableConPMovil). */
+	private int trenAudio = -1;
+	private int siguienteLlamada = 1;
+
 	Server(PCR pcr)
 	{
 		this.pcr = pcr;
-		try
+		try (BufferedReader bufferedReader = new BufferedReader(new FileReader("pmr_ips.ini")))
 		{
-			FileReader fileReader = new FileReader("pmr_ips.ini");
-			BufferedReader bufferedReader = new BufferedReader(fileReader);
 			String line = bufferedReader.readLine();
 			while (line != null)
 			{
@@ -108,7 +62,7 @@ public class Server {
     				String[] canales = token[1].trim().split(",");
     				for (String canal : canales)
     				{
-    					if (Integer.parseInt(canal) == pcr.canal)
+    					if (Integer.parseInt(canal.trim()) == pcr.canal)
     					{
     						this.ip = ip;
     						break;
@@ -117,167 +71,209 @@ public class Server {
 				}
 	    		line = bufferedReader.readLine();
 			}
-			bufferedReader.close();
 		} catch (Exception e) {
-			// TODO Auto-generated catch block
 			e.printStackTrace();
 		}
 		new Thread(() -> {
-			if (ip.equals("local"))
+			if (ip.equals("local")) escucharLocal();
+			else conectarCentral();
+		}).start();
+	}
+
+	/** Modo punto a punto: los PMR se conectan directamente a este PCR. */
+	private void escucharLocal()
+	{
+		try (ServerSocket ss = new ServerSocket(48300+pcr.canal)) {
+			while(true)
 			{
-				try {
-					ServerSocket ss = new ServerSocket(48300+pcr.canal);
-					while(true)
-					{
-						Socket s = ss.accept();
-						try {
-							InputStream in = s.getInputStream();
-							if (in.read() != pcr.canal) continue;
-							if (in.read() != 1) continue;
-						}
-						catch (IOException e) {
-							e.printStackTrace();
-							continue;
-						}
-						outputs.put(s, s.getOutputStream());
-						sockets.add(s);
-						new Thread(() -> {
-							while(sockets.contains(s)) read(s);
-						}).start();
-					}
-				} catch (IOException e) {
-					e.printStackTrace();
-				}
-			}
-			else
-			{
-				while(true)
-				{
+				Socket s = ss.accept();
+				new Thread(() -> {
 					try {
-						Socket s = new Socket(ip, 48301);
-						if (s != null)
-						{
-							OutputStream out = s.getOutputStream();
-							out.write(new byte[] {(byte)pcr.canal, (byte)0});
-							outputs.put(s, out);
-							sockets.add(s);
-							while(sockets.contains(s)) read(s);
+						Conexion c = new Conexion(s);
+						if (c.in.read() != pcr.canal || c.in.read() != 1) {
+							s.close();
+							return;
 						}
-						try {
-							Thread.sleep(500);
-						} catch (InterruptedException e) {
-							// TODO Auto-generated catch block
-							e.printStackTrace();
-						}
+						conexiones.add(c);
+						atender(c);
 					} catch (IOException e) {
 						e.printStackTrace();
 					}
-				}
+				}).start();
 			}
-		}).start();
-	}
-	boolean enviando=false;
-	void writeFast(byte[] data)
-	{
-		List<Socket> old = new ArrayList<>();
-		for (Socket s : sockets)
-		{
-			try {
-				OutputStream out = outputs.get(s);
-				out.write(data);
-			} catch (IOException e) {
-				synchronized(old)
-				{
-					old.add(s);
-					e.printStackTrace();
-				}
-			}
-		}
-		for (Socket s : old)
-		{
-			sockets.remove(s);
-			outputs.remove(s);
-		}
-	}
-	void enviar(int tren, byte[] bytes)
-	{
-		if (enviando) return;
-		enviando = true;
-		ByteArrayOutputStream o = new ByteArrayOutputStream();
-		o.write((byte)(tren/65536));
-		o.write((byte)((tren/256)%256));
-		o.write((byte)(tren%256));
-		o.write(bytes, 0, bytes.length);
-		byte[] b = o.toByteArray();
-		List<Socket> old = new ArrayList<>();
-		for (Socket s : sockets)
-		{
-			new Thread(() -> {
-			try {
-				OutputStream out = outputs.get(s);
-				for (int i=0; i<b.length; i++)
-				{
-					out.write(b[i]);
-					try {
-						Thread.sleep(300);
-					} catch (InterruptedException e) {
-						e.printStackTrace();
-					}
-				}
-			} catch (IOException e) {
-				synchronized(old)
-				{
-					old.add(s);
-					e.printStackTrace();
-				}
-			}}).start();
-		}
-		for (Socket s : old)
-		{
-			sockets.remove(s);
-			outputs.remove(s);
-		}
-		enviando = false;
-	}
-	void enviarMensaje(Mensajes mensaje, int tren)
-	{
-		enviar(tren, new byte[]{(byte)mensaje.getId()});
-	}
-	void enviarTexto(String texto, int tren)
-	{
-		ByteArrayOutputStream o = new ByteArrayOutputStream();
-		o.write((byte)255);
-		byte[] tb = texto.getBytes();
-		o.write((byte)tb.length);
-		o.write(tb, 0, tb.length);
-		enviar(tren, o.toByteArray());
-	}
-	public void enviarAudio(int tren)
-	{
-		try {
-			Thread.sleep(1000);
-		} catch (InterruptedException e) {
-			// TODO Auto-generated catch block
+		} catch (IOException e) {
 			e.printStackTrace();
 		}
-		while(enviando)
+	}
+
+	/** Modo servidor central: este PCR se conecta a server_tt. */
+	private void conectarCentral()
+	{
+		while(true)
 		{
 			try {
-				Thread.sleep(300);
-			} catch (InterruptedException e) {
-				// TODO Auto-generated catch block
+				Socket s = new Socket(ip, 48301);
+				Conexion c = new Conexion(s);
+				c.out.write(new byte[] {(byte)pcr.canal, (byte)0});
+				conexiones.add(c);
+				atender(c);
+			} catch (IOException e) {
 				e.printStackTrace();
 			}
+			try {
+				Thread.sleep(500);
+			} catch (InterruptedException e) {
+				return;
+			}
 		}
-		enviando = true;
-		Input in=new Input();
-		while(pcr.hablando)
+	}
+
+	private void atender(Conexion c)
+	{
+		try {
+			while (true) procesar(Protocolo.leer(c.in));
+		} catch (IOException e) {
+			cerrar(c);
+		}
+	}
+
+	private void cerrar(Conexion c)
+	{
+		conexiones.remove(c);
+		try {
+			c.socket.close();
+		} catch (IOException e) {}
+	}
+
+	private void procesar(Trama t)
+	{
+		switch (t.tipo) {
+		case Protocolo.MENSAJE:
+			if (t.datos.length < 1) return;
+			int id = t.datos[0] & 0xFF;
+			if (id >= Mensajes.values().length) return;
+			pcr.mensajeRecibido(Mensajes.fromId(id), t.tren);
+			break;
+		case Protocolo.TEXTO:
+			pcr.textoRecibido(new String(t.datos, StandardCharsets.UTF_8), t.tren);
+			break;
+		case Protocolo.ALIVE:
+			pcr.listatrenes.put(t.tren, System.currentTimeMillis());
+			break;
+		case Protocolo.AUDIO:
+			reproducir(t);
+			break;
+		case Protocolo.FIN_LLAMADA:
+			synchronized (this) {
+				if (t.tren == trenAudio) cerrarAudio();
+			}
+			pcr.finLlamadaRemota(t.tren, t.llamada);
+			break;
+		default:
+			// Tipo desconocido u OCUPADO: se ignora sin perder la sincronía.
+			break;
+		}
+	}
+
+	private synchronized void reproducir(Trama t)
+	{
+		int activa = pcr.llamada;
+		boolean aceptar;
+		if (activa != -1) {
+			aceptar = t.llamada == activa && t.tren == pcr.trenLlamada;
+		} else {
+			if (trenAudio == -1) trenAudio = t.tren;
+			aceptar = t.tren == trenAudio;
+		}
+		if (!aceptar) return;
+		if (audioOut == null) audioOut = new Output();
+		audioOut.play(G711.decodificar(t.datos));
+	}
+
+	synchronized void cerrarAudio()
+	{
+		if (audioOut != null) {
+			audioOut.stop();
+			audioOut = null;
+		}
+		trenAudio = -1;
+	}
+
+	private void difundir(int tipo, int tren, int llamada, byte[] datos)
+	{
+		for (Conexion c : conexiones)
 		{
-			writeFast(new byte[] {(byte)255,(byte)255,(byte)255,(byte)253});
-			writeFast(in.getAudio());
+			try {
+				Protocolo.escribir(c.out, tipo, tren, llamada, datos);
+			} catch (IOException e) {
+				cerrar(c);
+			}
 		}
-		writeFast(new byte[] {(byte)255,(byte)255,(byte)255,(byte)252});
-		enviando=false;
-		in.stop();
+	}
+
+	/** Envía una trama de datos simulando la velocidad del canal lento. */
+	private void enviarDatos(int tipo, int tren, int llamada, byte[] datos)
+	{
+		cola.execute(() -> {
+			long ms = Protocolo.retardo(tipo, datos);
+			difundir(Protocolo.OCUPADO, Protocolo.TREN_TODOS, 0, Protocolo.entero((int) ms));
+			try {
+				Thread.sleep(ms);
+			} catch (InterruptedException e) {
+				return;
+			}
+			difundir(tipo, tren, llamada, datos);
+		});
+	}
+
+	void enviarMensaje(Mensajes mensaje, int tren)
+	{
+		enviarDatos(Protocolo.MENSAJE, tren, 0, new byte[]{(byte)mensaje.getId()});
+	}
+
+	void enviarTexto(String texto, int tren)
+	{
+		byte[] tb = texto.getBytes(StandardCharsets.UTF_8);
+		if (tb.length > 255) tb = java.util.Arrays.copyOf(tb, 255);
+		enviarDatos(Protocolo.TEXTO, tren, 0, tb);
+	}
+
+	synchronized int nuevaLlamada()
+	{
+		int id = siguienteLlamada;
+		siguienteLlamada = siguienteLlamada >= 0xFFFF ? 1 : siguienteLlamada + 1;
+		return id;
+	}
+
+	/**
+	 * Envía el mensaje que abre la llamada (Hable o LlamadaGeneral) y, cuando
+	 * ya ha salido, empieza a transmitir audio hasta que la llamada termine.
+	 */
+	void iniciarLlamada(Mensajes mensaje, int tren, int llamada)
+	{
+		enviarDatos(Protocolo.MENSAJE, tren, llamada, new byte[]{(byte)mensaje.getId()});
+		cola.execute(() -> new Thread(() -> transmitirAudio(tren, llamada), "PCR-audio").start());
+	}
+
+	void finalizarLlamada(int tren, int llamada)
+	{
+		cola.execute(() -> difundir(Protocolo.FIN_LLAMADA, tren, llamada, null));
+		cerrarAudio();
+	}
+
+	private void transmitirAudio(int tren, int llamada)
+	{
+		if (pcr.llamada != llamada) return;
+		Input in = new Input();
+		try {
+			while (pcr.llamada == llamada)
+			{
+				byte[] pcm = in.getAudio();
+				if (pcm == null) break;
+				difundir(Protocolo.AUDIO, tren, llamada, G711.codificar(pcm));
+			}
+		} finally {
+			in.stop();
+		}
 	}
 }

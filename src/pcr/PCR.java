@@ -6,19 +6,25 @@ import java.util.Dictionary;
 import java.util.HashMap;
 
 import javax.swing.JOptionPane;
+import javax.swing.SwingUtilities;
 
 import pcr.gui.BotonPCR;
 import pcr.gui.PanelPCR;
 import pmr.PMR.Mensajes;
 import pmr.gui.BotonTT;
+import streaming.Protocolo;
 
 public class PCR {
 	Server server;
 	PanelPCR panel;
 	int canal;
 	public HashMap<Integer, Long> listatrenes = new HashMap<>();
-	boolean hablando;
-	boolean llamadaGeneral = false;
+	volatile boolean hablando;
+	volatile boolean llamadaGeneral = false;
+	/** Id de la llamada en curso del PCR, o -1. */
+	volatile int llamada = -1;
+	/** Tren de la llamada en curso (TREN_TODOS en llamada general). */
+	volatile int trenLlamada = -1;
 	int hable_pm1=-1;
 	int hable_pm2=-1;
 	public static void main(String args[])
@@ -65,30 +71,19 @@ public class PCR {
         mensajes_ctc.put(Mensajes.HableConPMovil, "HABLE CON PUESTO MOVIL");
         mensajes_ctc.put(Mensajes.LlamadaGeneral, "LLAMADA GENERAL");
 	}
-	public void enviarMensaje(Mensajes mensaje, int tren)
+	public synchronized void enviarMensaje(Mensajes mensaje, int tren)
 	{
 		if (mensaje == Mensajes.LlamadaGeneral)
 		{
 			if (llamadaGeneral)
 			{
-				llamadaGeneral = hablando = false;
-				for (BotonPCR b : panel.botones)
-				{
-					b.setEnabled(true);
-				}
+				finalizarLlamada();
 			}
 			else
 			{
-				for (BotonPCR b : panel.botones)
-				{
-					b.setEnabled("Llamada general".equals(b.getText()));
-				}
+				finalizarLlamada();
 				llamadaGeneral = true;
-				hablando = true;
-				server.enviarMensaje(mensaje, 0xffffff);
-				new Thread(() -> {
-					server.enviarAudio(0xffffff);
-				}).start();
+				iniciarLlamada(mensaje, Protocolo.TREN_TODOS, "Llamada general");
 			}
 		}
 		else
@@ -97,28 +92,53 @@ public class PCR {
 			{
 				if (hablando)
 				{
-					for (BotonPCR b : panel.botones)
-					{
-						b.setEnabled(true);
-					}
-					hablando = false;
+					finalizarLlamada();
 					return;
 				}
-				else
-				{
-					for (BotonPCR b : panel.botones)
-					{
-						b.setEnabled("Hable".equals(b.getText()));
-					}
-					hablando = true;
-					new Thread(() -> {
-						server.enviarAudio(tren);
-					}).start();
-				}
+				iniciarLlamada(mensaje, tren, "Hable");
 			}
-			server.enviarMensaje(mensaje, tren);
+			else
+			{
+				server.enviarMensaje(mensaje, tren);
+			}
             panel.textLlamadaSal.append("[" + getTime() + "] Canal " + canal + " Tren " + tren + ": " + mensajes_ctc.get(mensaje) + "\r\n");
 		}
+	}
+	/** Abre una llamada: deja habilitado solo el botón que la cuelga y empieza a enviar audio. */
+	private void iniciarLlamada(Mensajes mensaje, int tren, String boton)
+	{
+		hablando = true;
+		trenLlamada = tren;
+		llamada = server.nuevaLlamada();
+		habilitarBotones(boton);
+		server.iniciarLlamada(mensaje, tren, llamada);
+	}
+	/** Cuelga la llamada en curso, si la hay, y lo notifica a los PMR. */
+	synchronized void finalizarLlamada()
+	{
+		int id = llamada;
+		llamadaGeneral = hablando = false;
+		llamada = -1;
+		habilitarBotones(null);
+		if (id != -1) server.finalizarLlamada(trenLlamada, id);
+		trenLlamada = -1;
+	}
+	/** El PMR ha colgado. */
+	synchronized void finLlamadaRemota(int tren, int id)
+	{
+		if (id != llamada || tren != trenLlamada || llamadaGeneral) return;
+		finalizarLlamada();
+		panel.textLlamadaEnt.append("[" + getTime() + "] Canal " + canal + " Tren " + tren + ": FIN DE LLAMADA\r\n");
+	}
+	/** Con null habilita todos los botones; si no, solo el del texto indicado. */
+	private void habilitarBotones(String soloEste)
+	{
+		SwingUtilities.invokeLater(() -> {
+			for (BotonPCR b : panel.botones)
+			{
+				b.setEnabled(soloEste == null || soloEste.equals(b.getText()));
+			}
+		});
 	}
 	public synchronized void mensajeRecibido(Mensajes mensaje, int tren)
 	{
@@ -128,16 +148,7 @@ public class PCR {
 		panel.textLlamadaEnt.append( "[" + getTime() + "] Canal " + canal + " Tren " + tren + ": " + mensajes_tren.get(mensaje) + "\r\n");
 		if (mensaje == Mensajes.Emergencia)
 		{
-			llamadaGeneral = hablando = false;
-			while(server.enviando)
-			{
-				try {
-					Thread.sleep(300);
-				} catch (InterruptedException e) {
-					// TODO Auto-generated catch block
-					e.printStackTrace();
-				}
-			}
+			finalizarLlamada();
 			enviarMensaje(Mensajes.Hable, tren);
 		}
 		//panel.display.setText();

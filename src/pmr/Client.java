@@ -1,15 +1,15 @@
 package pmr;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
-import java.io.EOFException;
+import java.io.DataInputStream;
 import java.io.FileReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Hashtable;
-import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.swing.JOptionPane;
 import javax.swing.Timer;
@@ -17,27 +17,33 @@ import javax.swing.Timer;
 import pmr.PMR.Estado;
 import pmr.PMR.Mensajes;
 import pmr.PMR.Modo;
+import streaming.G711;
 import streaming.Input;
 import streaming.Output;
+import streaming.Protocolo;
+import streaming.Protocolo.Trama;
 
 public class Client {
-	Socket client;
+	volatile Socket client;
 	int canalconectado = -1;
 	PMR pmr;
-	InputStream in;
-	OutputStream out;
+	volatile DataInputStream in;
+	volatile OutputStream out;
 	Output audioOut;
 	Hashtable<Integer, String> ips = new Hashtable<>();
 	boolean p2p = false;
-	boolean enviando;
-	boolean recibiendo;
+	/** Se está transmitiendo (mensaje, texto o audio): luz CON. */
+	private final AtomicBoolean enviando = new AtomicBoolean(false);
+	/** Hasta cuándo se considera ocupado el canal: luz OC. */
+	private volatile long ocupadoHasta;
+	/** Id de la llamada recibida en curso, o -1. */
+	volatile int llamada = -1;
+
 	Client(PMR pmr)
 	{
 		this.pmr = pmr;
-		try
+		try (BufferedReader bufferedReader = new BufferedReader(new FileReader("pmr_ips.ini")))
 		{
-			FileReader fileReader = new FileReader("pmr_ips.ini");
-			BufferedReader bufferedReader = new BufferedReader(fileReader);
 			String line = bufferedReader.readLine();
 			while (line != null)
 			{
@@ -48,14 +54,12 @@ public class Client {
     				String[] canales = token[1].trim().split(",");
     				for (String canal : canales)
     				{
-    					ips.put(Integer.parseInt(canal), ip);
+    					ips.put(Integer.parseInt(canal.trim()), ip);
     				}
 				}
 	    		line = bufferedReader.readLine();
 			}
-			bufferedReader.close();
 		} catch (Exception e) {
-			// TODO Auto-generated catch block
 			e.printStackTrace();
 		}
 		if (ips.isEmpty())
@@ -81,22 +85,29 @@ public class Client {
 		{
 			try {
 				if (client != null) client.close();
-				client = new Socket(ips.getOrDefault(pmr.canal, "127.0.0.1"), p2p ? (48300 + pmr.canal) : 48301);
-				in = client.getInputStream();
-				out = client.getOutputStream();
+				Socket s = new Socket(ips.getOrDefault(pmr.canal, "127.0.0.1"), p2p ? (48300 + pmr.canal) : 48301);
+				in = new DataInputStream(s.getInputStream());
+				out = s.getOutputStream();
 				out.write(new byte[] {(byte)pmr.canal,(byte)1});
+				client = s;
 				canalconectado = pmr.canal;
 				alive();
 			} catch (IOException e) {
-				client = null;
-				canalconectado = -1;
+				desconectar();
 				e.printStackTrace();
 			}
 		}
 	}
+	private void desconectar()
+	{
+		client = null;
+		canalconectado = -1;
+		ocupadoHasta = 0;
+	}
 	public boolean conectado()
 	{
-		return client != null && client.isConnected();
+		Socket s = client;
+		return s != null && s.isConnected();
 	}
 	public boolean rf()
 	{
@@ -104,160 +115,175 @@ public class Client {
 	}
 	public boolean ocupado()
 	{
-		return conectado() && recibiendo;
+		return conectado() && System.currentTimeMillis() < ocupadoHasta;
 	}
 	public boolean con()
 	{
-		if (conectado() && enviando) return true;
+		if (conectado() && enviando.get()) return true;
 		if (pmr.estado == Estado.MensajeEnviado) return (System.currentTimeMillis()/500)%2==0;
 		return false;
 	}
-	public synchronized boolean enviar(byte[] datos)
+	/**
+	 * Envía una trama de datos simulando la velocidad del canal lento.
+	 * Devuelve false si ya se está transmitiendo o no hay conexión; el PMR
+	 * reintenta.
+	 */
+	private boolean enviar(int tipo, byte[] datos)
 	{
-		if (enviando) return false;
 		if (pmr.ntren < 0) return false;
-		ByteArrayOutputStream o = new ByteArrayOutputStream();
-		enviando = true;
-		o.write((byte)(pmr.ntren/65536));
-		o.write((byte)((pmr.ntren/256)%256));
-		o.write((byte)(pmr.ntren%256));
-		o.write(datos, 0, datos.length);
-		byte[] b = o.toByteArray();
+		if (!enviando.compareAndSet(false, true)) return false;
 		try {
-			for (int i=0; i<b.length; i++)
-			{
-				out.write(b[i]);
-				try {
-					Thread.sleep(300);
-				} catch (InterruptedException e) {
-					e.printStackTrace();
-				}
-			}
-			enviando = false;
+			OutputStream o = out;
+			if (client == null || o == null) return false;
+			Thread.sleep(Protocolo.retardo(tipo, datos));
+			Protocolo.escribir(o, tipo, pmr.ntren, 0, datos);
 			return true;
 		} catch (IOException e) {
-			client = null;
-			canalconectado = -1;
+			desconectar();
 			e.printStackTrace();
+			return false;
+		} catch (InterruptedException e) {
+			return false;
+		} finally {
+			enviando.set(false);
 		}
-		enviando = false;
-		return false;
 	}
 	public boolean enviarMensaje(Mensajes mensaje)
 	{
-		return enviar(new byte[]{(byte)mensaje.getId()});
+		return enviar(Protocolo.MENSAJE, new byte[]{(byte)mensaje.getId()});
 	}
 	public boolean enviarTexto(String texto)
 	{
-		ByteArrayOutputStream o = new ByteArrayOutputStream();
-		o.write((byte)255);
-		byte[] tb = texto.getBytes();
-		o.write((byte)tb.length);
-		o.write(tb, 0, tb.length);
-		return enviar(o.toByteArray());
+		byte[] tb = texto.getBytes(StandardCharsets.UTF_8);
+		if (tb.length > 255) tb = Arrays.copyOf(tb, 255);
+		return enviar(Protocolo.TEXTO, tb);
 	}
+	private boolean enLlamada(int id)
+	{
+		return pmr.estado == Estado.ComunicacionEstablecida && pmr.descolgado && llamada == id;
+	}
+	/** Transmite el micrófono mientras el teléfono esté descolgado en la llamada actual. */
 	public void enviarAudio()
 	{
-		while(enviando) {
+		int id = llamada;
+		while (!enviando.compareAndSet(false, true))
+		{
+			if (!enLlamada(id)) return;
 			try {
-				Thread.sleep(300);
+				Thread.sleep(50);
 			} catch (InterruptedException e) {
-				e.printStackTrace();
+				return;
 			}
 		}
-		enviando = true;
-		Input in=new Input();
+		Input mic = new Input();
 		try {
-			while(pmr.estado == Estado.ComunicacionEstablecida && pmr.descolgado)
+			OutputStream o = out;
+			if (o == null) return;
+			while (enLlamada(id))
 			{
-				ByteArrayOutputStream o = new ByteArrayOutputStream();
-				o.write((byte)(pmr.ntren/65536));
-				o.write((byte)((pmr.ntren/256)%256));
-				o.write((byte)(pmr.ntren%256));
-				o.write((byte)253);
-				o.write(in.getAudio());
-				out.write(o.toByteArray());
+				byte[] pcm = mic.getAudio();
+				if (pcm == null) {
+					// Sin micrófono: se sigue escuchando hasta colgar.
+					Thread.sleep(100);
+					continue;
+				}
+				Protocolo.escribir(o, Protocolo.AUDIO, pmr.ntren, id, G711.codificar(pcm));
 			}
-			out.write(new byte[] {(byte)255,(byte)255,(byte)255,(byte)252});
+			Protocolo.escribir(o, Protocolo.FIN_LLAMADA, pmr.ntren, id, null);
 		} catch (IOException e) {
-			// TODO Auto-generated catch block
+			desconectar();
 			e.printStackTrace();
+		} catch (InterruptedException e) {
+		} finally {
+			enviando.set(false);
+			mic.stop();
 		}
-		enviando=false;
-		in.stop();
 	}
 	public void alive()
 	{
 		if (client == null) return;
-		enviar(new byte[]{(byte)254});
+		enviar(Protocolo.ALIVE, null);
+	}
+	private void cerrarAudio()
+	{
+		if (audioOut != null)
+		{
+			audioOut.stop();
+			audioOut = null;
+		}
+	}
+	private static boolean esLlamada(Mensajes m)
+	{
+		return m == Mensajes.Hable || m == Mensajes.HableConPMovil || m == Mensajes.LlamadaGeneral || m == Mensajes.ConexionMegafonia;
+	}
+	/** Termina la llamada en curso, si la hay, y vuelve al estado normal. */
+	private void terminarLlamada()
+	{
+		cerrarAudio();
+		llamada = -1;
+		if (pmr.estado == Estado.ComunicacionEstablecida || pmr.estado == Estado.ComunicacionRecibida)
+		{
+			pmr.mensaje_recibido = null;
+			pmr.estado = Estado.Normal;
+			pmr.descolgado = false;
+		}
 	}
 	void recibirMensaje()
 	{
-		if (client == null)
+		DataInputStream entrada = in;
+		if (client == null || entrada == null)
 		{
 			try {
 				Thread.sleep(500);
 			} catch (InterruptedException e) {
-				// TODO Auto-generated catch block
-				e.printStackTrace();
 			}
 			return;
 		}
+		Trama t;
 		try {
-			int trn = in.read();
-			if (trn == -1) throw new EOFException();
-			recibiendo = true;
-			trn = in.read() + trn * 256;
-			trn = in.read() + trn * 256;
-			int code = in.read();
-			if (code != 253 && code != Mensajes.Hable.getId() && code != Mensajes.HableConPMovil.getId() && code != Mensajes.LlamadaGeneral.getId() && code != Mensajes.ConexionMegafonia.getId())
-			{
-				if (audioOut != null)
-				{
-					audioOut.stop();
-					audioOut = null;
-				}
-				if (pmr.estado == Estado.ComunicacionEstablecida || pmr.estado == Estado.ComunicacionRecibida)
-				{
-					pmr.mensaje_recibido = null;
-					pmr.estado = Estado.Normal;
-					pmr.descolgado = false;
-				}
-			}
-			if (code == 255)
-			{
-				int length = in.read();
-				byte[] data = new byte[length];
-				for (int i=0; i<length; i++)
-				{
-					data[i] = (byte)in.read();
-				}
-				if (trn == pmr.ntren) pmr.textoRecibido(new String(data));
-			}
-			else if (code == 253)
-			{
-				if (audioOut == null && trn == pmr.ntren) audioOut = new Output();
-				byte[] data = new byte[Input.BUFFERSIZE];
-				int numread = 0;
-				while(numread<Input.BUFFERSIZE)
-					numread += in.read(data, numread, Input.BUFFERSIZE-numread);
-				if ((pmr.estado == Estado.ComunicacionEstablecida && pmr.descolgado) || pmr.estado == Estado.ComunicacionRecibida)
-				{
-					if (audioOut == null) audioOut = new Output();
-					audioOut.play(data);
-				}
-			}
-			else if (code == 252) {}
-			else
-			{
-				if (trn == pmr.ntren || trn == 0xffffff) pmr.mensajeRecibido(Mensajes.fromId(code));
-			}
-			if (code != 253) recibiendo = false;
+			t = Protocolo.leer(entrada);
 		} catch (IOException e) {
-			client = null;
-			canalconectado = -1;
-			recibiendo = false;
+			if (entrada == in) desconectar();
 			e.printStackTrace();
+			return;
+		}
+		boolean paraMi = t.tren == pmr.ntren || t.tren == Protocolo.TREN_TODOS;
+		switch (t.tipo) {
+		case Protocolo.OCUPADO:
+			ocupadoHasta = System.currentTimeMillis() + Protocolo.entero(t.datos);
+			break;
+		case Protocolo.AUDIO:
+			ocupadoHasta = Math.max(ocupadoHasta, System.currentTimeMillis() + 300);
+			if (!paraMi || t.llamada != llamada) break;
+			if ((pmr.estado == Estado.ComunicacionEstablecida && pmr.descolgado) || pmr.estado == Estado.ComunicacionRecibida)
+			{
+				if (audioOut == null) audioOut = new Output();
+				audioOut.play(G711.decodificar(t.datos));
+			}
+			break;
+		case Protocolo.FIN_LLAMADA:
+			if (paraMi && t.llamada == llamada)
+			{
+				terminarLlamada();
+				pmr.updateState();
+			}
+			break;
+		case Protocolo.MENSAJE:
+			if (!paraMi || t.datos.length < 1) break;
+			int id = t.datos[0] & 0xFF;
+			if (id >= Mensajes.values().length) break;
+			Mensajes m = Mensajes.fromId(id);
+			terminarLlamada();
+			if (esLlamada(m)) llamada = t.llamada;
+			pmr.mensajeRecibido(m);
+			break;
+		case Protocolo.TEXTO:
+			if (!paraMi) break;
+			terminarLlamada();
+			pmr.textoRecibido(new String(t.datos, StandardCharsets.UTF_8));
+			break;
+		default:
+			break;
 		}
 	}
 }

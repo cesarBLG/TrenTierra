@@ -4,13 +4,16 @@
 #include <sys/select.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <signal.h>
 #endif
 #include <set>
 #include <map>
+#include <string>
 //#include <openssl/sha.h>
 #include <iostream>
 #include <chrono>
 #include <ctime>
+#include <csignal>
 enum struct conn_status
 {
     PendingUser,
@@ -29,7 +32,26 @@ struct connection
     std::string user;
     int remaining_passwd_length;
     std::string passwd;
+    // Bytes recibidos que aun no forman una trama completa
+    std::string pending;
 };
+// Cabecera de trama: [tipo:1][tren:3][llamada:2][longitud:2]
+const size_t FRAME_HEADER = 8;
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+// Envia todo el buffer aunque send() lo trocee
+bool send_all(int fd, const char *data, size_t len)
+{
+    while (len > 0)
+    {
+        int n = send(fd, data, len, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        data += n;
+        len -= n;
+    }
+    return true;
+}
 std::map<int, connection> fds;
 std::map<int,std::set<int>> pmr_fds;
 std::map<int,int> pcr_fds;
@@ -38,6 +60,12 @@ void log(std::string msg)
     auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     struct tm t = *localtime(&now);
     std::cout<<"["<<t.tm_hour<<":"<<t.tm_min<<":"<<t.tm_sec<<"] "<<msg<<std::endl;
+}
+// Se pone a 0 al recibir SIGTERM/SIGINT para salir del bucle principal
+volatile sig_atomic_t running = 1;
+void stop_handler(int)
+{
+    running = 0;
 }
 int main()
 {
@@ -48,6 +76,14 @@ int main()
 #ifdef _WIN32
     WSADATA wsa;
     WSAStartup(MAKEWORD(2,2), &wsa);
+#else
+    signal(SIGPIPE, SIG_IGN);
+    // Sin SA_RESTART para que select() vuelva con EINTR al recibir la señal
+    struct sigaction sa = {};
+    sa.sa_handler = stop_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
 #endif
     int server = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in serv;
@@ -75,7 +111,7 @@ int main()
         //perror("listen");
         return 1;
     }
-    while(true)
+    while(running)
     {
         fd_set read_fds;
         fd_set error_fds;
@@ -202,37 +238,50 @@ int main()
                                     else
                                     {
                                         auto it2 = pcr_fds.find(it->second.channel);
-                                        if (it2 != pcr_fds.end()) old_fds.insert(it2->first);
+                                        if (it2 != pcr_fds.end()) old_fds.insert(it2->second);
                                         pcr_fds[it->second.channel] = it->first;
                                         log("Usuario "+it->second.user+" conectado como PCR al canal "+std::to_string(it->second.channel));
                                     }
                                     i++;
                                     break;
                                 case conn_status::Connected:
-                                    if (it->second.client)
-                                    {
-                                        auto it2 = pcr_fds.find(it->second.channel);
-                                        if (it2 != pcr_fds.end() && send(it2->second, buff, nread-i, 0) == -1)
-                                        {
-                                            old_fds.insert(it2->second);
-                                            pcr_fds.erase(it2);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        auto &pmrs = pmr_fds[it->second.channel];
-                                        for (auto it2 = pmrs.begin(); it2 != pmrs.end(); )
-                                        {
-                                            if (send(*it2, buff, nread-i, 0) == -1)
-                                            {
-                                                old_fds.insert(*it2);
-                                                it2 = pmrs.erase(it2);
-                                            }
-                                            else ++it2;
-                                        }
-                                    }
+                                {
+                                    // Solo se reenvian tramas completas: asi las de varios
+                                    // PMR nunca se entremezclan en la conexion del PCR.
+                                    std::string &pending = it->second.pending;
+                                    pending.append(buff + i, nread - i);
                                     i = nread;
+                                    while (pending.size() >= FRAME_HEADER)
+                                    {
+                                        size_t len = ((unsigned char)pending[6] << 8) | (unsigned char)pending[7];
+                                        size_t total = FRAME_HEADER + len;
+                                        if (pending.size() < total) break;
+                                        if (it->second.client)
+                                        {
+                                            auto it2 = pcr_fds.find(it->second.channel);
+                                            if (it2 != pcr_fds.end() && !send_all(it2->second, pending.data(), total))
+                                            {
+                                                old_fds.insert(it2->second);
+                                                pcr_fds.erase(it2);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            auto &pmrs = pmr_fds[it->second.channel];
+                                            for (auto it2 = pmrs.begin(); it2 != pmrs.end(); )
+                                            {
+                                                if (!send_all(*it2, pending.data(), total))
+                                                {
+                                                    old_fds.insert(*it2);
+                                                    it2 = pmrs.erase(it2);
+                                                }
+                                                else ++it2;
+                                            }
+                                        }
+                                        pending.erase(0, total);
+                                    }
                                     break;
+                                }
                                 default:
                                     i = nread;
                                     break;
@@ -257,4 +306,22 @@ int main()
             }
         }
     }
+    log("Cerrando servidor");
+    for (auto &entry : fds)
+    {
+    #ifdef _WIN32
+        shutdown(entry.first, SD_BOTH);
+        closesocket(entry.first);
+    #else
+        shutdown(entry.first, SHUT_RDWR);
+        close(entry.first);
+    #endif
+    }
+#ifdef _WIN32
+    closesocket(server);
+    WSACleanup();
+#else
+    close(server);
+#endif
+    return 0;
 }
